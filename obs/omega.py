@@ -2,8 +2,14 @@ import xarray as xr
 import numpy as np
 from gsw import Nsquared, z_from_p
 from scipy.integrate import cumulative_trapezoid
+from scipy.ndimage import median_filter, gaussian_filter1d, gaussian_filter
 
-__all__ = ['buoyancy_frequency', 'regrid_to_depth', 'ageostrophic_velocity_from_omega']
+
+__all__ = ['buoyancy_frequency', 'smooth_N2', 'regrid_to_depth', 'smooth_topography',
+           'boundary_conditions_for_omega', 'BOTTOM_BCS']
+
+# bottom boundary conditions of the omega equation (see velagem/docs/omega-boundary.tex)
+BOTTOM_BCS = ('zero', 'kinematic')
 
 def buoyancy_frequency(satgem, lon_name='longitude', lat_name='latitude', z_name='pressure'):
     """
@@ -36,6 +42,35 @@ def buoyancy_frequency(satgem, lon_name='longitude', lat_name='latitude', z_name
 
     return N2
 
+def smooth_N2(N2, dim='depth', median_size=5, gaussian_sigma=1.5, floor=1e-8):
+    """
+    Smooth a stratification (N^2) profile along `dim` without truncating
+    the domain or relying on a hard floor to suppress noisy/near-zero values.
+    """
+
+    N2 = N2.sortby(dim)
+    # fill nan and extrapolate at the ends of the profile
+    N2_filled = N2.interpolate_na(dim=dim, method='linear', fill_value='extrapolate')
+
+    # smooth in log-space, treating the surface and deep proportinally
+    prop = np.log(N2_filled.clip(min=floor))
+
+    def _smooth_1d(arr):
+        arr = median_filter(arr, size=median_size, mode='nearest')
+        arr = gaussian_filter1d(arr, sigma=gaussian_sigma, mode='nearest')
+        return arr
+
+    logN2_smooth = xr.apply_ufunc(
+        _smooth_1d, prop,
+        input_core_dims=[[dim]], output_core_dims=[[dim]],
+        vectorize=True,
+    )
+
+    N2_smooth = np.exp(logN2_smooth)
+    N2_smooth = xr.where(N2_smooth < floor, floor, N2_smooth)
+    
+    return N2_smooth.sortby(dim, ascending=False)
+
 def regrid_to_depth(ds, ssh, deltaD, gravity, depth_grd, variables=None):
     """
     Transform a dataset from pressure to depth coordinates.
@@ -61,23 +96,41 @@ def regrid_to_depth(ds, ssh, deltaD, gravity, depth_grd, variables=None):
     if variables is None:
         variables = [var for var in list(ds.variables.keys()) if var not in list(ds.coords.keys())]
     
+    ssh = ssh.get("adt", ssh.get("ADT", ssh))
+
     # --- 1. Compute depth from pressure (your existing logic) ---
     # geopotential at p_0 surface
     # p_0 = rho_0 * g * eta
     # surface geopotential
-    Phi = gravity * ssh.adt
+    Phi = gravity * ssh
     
-    depth = xr.apply_ufunc(z_from_p, ds.pressure, ds.latitude, deltaD, Phi, dask="parallelized", output_dtypes=[float],)
-    
-    # depth dims are broadcast across (time, latitude, longitude, pressure)
-    depth = depth.transpose("time", "latitude", "longitude", "pressure")
+    depth = xr.apply_ufunc(z_from_p, ds.pressure, ds.latitude, deltaD, Phi,
+                           dask="parallelized", output_dtypes=[float],).transpose(
+        "time", "latitude", "longitude", "pressure")
 
     # --- 2. 1D interpolation along pressure for each (t, lat, lon) column ---
     def _interp_column(var_col, depth_col, target):
-        # np.interp requires strictly increasing x, so flip.
-        order = np.argsort(depth_col)
-        return np.interp(target, depth_col[order], var_col[order], left=np.nan, right=np.nan)
-
+        # Remove NaNs
+        valid     = np.isfinite(depth_col) & np.isfinite(var_col)
+        depth_col = depth_col[valid]
+        var_col   = var_col[valid]
+        
+        if len(depth_col) < 2:
+            return np.full(len(target), np.nan)
+        
+        # Sort ascending and remove duplicates
+        order        = np.argsort(depth_col)
+        depth_sorted = depth_col[order]
+        var_sorted   = var_col[order]
+        
+        _, unique_idx = np.unique(depth_sorted, return_index=True)
+        depth_unique  = depth_sorted[unique_idx]
+        var_unique    = var_sorted[unique_idx]
+    
+        # flip it to ascending for np.interp, then flip result back to match original target order
+        result = np.interp(np.flip(target), depth_unique, var_unique, left=np.nan, right=np.nan)
+        return np.flip(result)
+    
     def _to_depth(var):
         return xr.apply_ufunc(_interp_column, var, depth,
             input_core_dims=[["pressure"], ["pressure"]], output_core_dims=[["depth"]], exclude_dims={"pressure"},
@@ -102,92 +155,134 @@ def regrid_to_depth(ds, ssh, deltaD, gravity, depth_grd, variables=None):
     
     return out
 
-def ageostrophic_velocity_from_omega(w, Qx, Qy, N2, f, finitediff=None, bc_level="bottom"):
+def smooth_topography(H, scale_km, lat='latitude', lon='longitude', R_earth=6371e3):
+    """
+    Gaussian smoothing of the seafloor height H (lat, lon) with standard deviation `scale_km`, used for
+    the slope in the kinematic bottom condition w_b = u_b . grad(h). The grid spacing in km is taken
+    at the mean latitude; NaN (land) is left out of the average and stays NaN.
+    """
+    dlat = float(abs(H[lat].diff(lat)).median())
+    dlon = float(abs(H[lon].diff(lon)).median())
+    dy = R_earth * np.deg2rad(dlat) / 1e3
+    dx = R_earth * np.deg2rad(dlon) * np.cos(np.deg2rad(float(H[lat].mean()))) / 1e3
+    H = H.transpose(lat, lon)
+    valid = np.isfinite(H.values)
+    sigma = (scale_km / dy, scale_km / dx)
+    num = gaussian_filter(np.where(valid, H.values, 0.), sigma, mode='nearest')
+    den = gaussian_filter(valid.astype(float), sigma, mode='nearest')
+    out = H.copy(data=np.where(valid, num / den, np.nan))
+    out.attrs.update(H.attrs, smoothing=f'Gaussian, sigma = {scale_km:g} km')
+    return out
 
-    # ------------------------------------------------------------------
-    # 0. Validate inputs
-    # ------------------------------------------------------------------
-    if finitediff is None:
-        dim_mapping = {"Z": "depth", "Y": "latitude", "X": "longitude"}
-        BCs = {'X': ('extend', 'extend'),
-               'Y': ('extend', 'extend'),
-               'Z': ('extend', 'extend')}
-        coords='lat-lon'
-        fd = FiniteDiff(dim_mapping, BCs=BCs, coords=coords, fill=0)
+
+def _bottom_level(FQ):
+    """
+    First undefined level below each water column of the forcing FQ (time, depth, lat, lon).
+
+    Returns kb (index of the first level below the water column), zb (its depth; the deepest grid
+    level for columns without an undefined level) and has_bottom (column has an undefined level).
+    The surface level is never taken as the bottom.
+    """
+    invalid = FQ.isel(time=0, drop=True).isnull()
+    invalid = invalid.where(invalid.depth < 0, False)
+    has_bottom = invalid.any('depth')
+    kb = invalid.argmax('depth')
+    zb = FQ.depth.isel(depth=kb).where(has_bottom, FQ.depth.min())
+    return kb, zb, has_bottom
+
+
+def boundary_conditions_for_omega(grid, FQ, bottom='kinematic', *, N2=None, w_side=None, mask_topo=None,
+                                  vel=None, H=None, H_slope=None, decay_scale=100.0,
+                                  dims=('time', 'depth', 'latitude', 'longitude')):
+    """
+    Boundary conditions for the QG omega equation solved with xinvert (see velagem/src/03_omega.py).
+
+        f^2 d2w/dz2 + N^2 lap_h(w) = FQ
+
+    Surface: w = 0 (rigid lid; `w_side` there, which is 0 for w from gradient-wind continuity).
+    Lateral edges: set by the solver's iParams['BCs'] ('extend': dw/dn = 0; 'fixed': `w_side`).
+    Topography flanks: w = 0 (xinvert keeps undefined cells at 0). `w_side` is also the initial guess.
+    Bottom, `bottom`:
+
+    - 'zero':      w = 0 at the first level below the water column;
+    - 'kinematic': w = u_b . grad(h) where the forcing ends at the seafloor (no flow through a sloping
+                   bottom); columns deeper than the forcing end on an artificial level and keep w = 0.
+                   xinvert keeps w = 0 at every undefined point, so the value is imposed by lifting:
+                   w = w' + w_lift, with w_lift = w_b at the bottom level decaying upward over
+                   `decay_scale` (m); w' solves the equation with forcing FQ - L(w_lift).
+
+    Parameters
+    ----------
+    grid : oceanpy Grid ('X', 'Y' on longitude, latitude)
+    FQ : xr.DataArray (time, depth, latitude, longitude), forcing; NaN below the water column.
+    bottom : {'zero', 'kinematic'}
+    N2 : xr.DataArray (depth,) or (time, depth), buoyancy frequency used by the solver (kinematic).
+    w_side : xr.DataArray, optional, boundary values of w at the lateral edges (same grid as FQ).
+    mask_topo : xr.DataArray of bool, optional, True below the seafloor.
+    vel : xr.Dataset with 'u', 'v' (forcing velocity; kinematic only).
+    H : xr.DataArray (latitude, longitude), seafloor height (negative; kinematic only); decides where the
+        GEM reaches the seafloor (must match the topography mask).
+    H_slope : xr.DataArray, optional, seafloor height used only for the slope in w_b = u_b . grad(h)
+        (e.g. smoothed with smooth_topography); default H.
+    decay_scale : float, vertical scale (m) of the lifting field (kinematic only).
+
+    Returns
+    -------
+    xr.Dataset with
+        FQ    : forcing passed to the solver (FQ - L(w_lift) for kinematic);
+        icbc  : initial guess and fixed boundary values;
+        wb    : bottom vertical velocity (time, latitude, longitude); 0 unless kinematic;
+        w_lift: (kinematic only) field added to the solution;
+    attrs: bottom, and for kinematic the fraction of seafloor columns.
+    """
+    if bottom not in BOTTOM_BCS:
+        raise ValueError(f"unknown bottom boundary condition {bottom!r}, choose from {BOTTOM_BCS}")
+
+    FQ = FQ.transpose(*dims)
+    if w_side is None:
+        icbc = xr.zeros_like(FQ)
     else:
-        fd = finitediff
+        icbc = xr.where(np.isfinite(w_side), w_side, 0).transpose(*dims)
+    if mask_topo is not None:
+        icbc = icbc.where(~mask_topo, 0)
+    icbc = icbc.transpose(*dims)
 
-        keys = fd.dmap.keys()
-        for key in keys:
-            if key not in keys:
-                raise ValueError(f"dim_mapping must contain '{key}'. Got: {keys}")
-     
-    zdim = fd.dmap['Z']
-    if zdim not in w.dims:
-        raise ValueError(f"Z dimension '{zdim}' not found in w.dims = {w.dims}")
- 
-    if bc_level not in ("bottom", "top"):
-        raise ValueError(f"bc_level must be 'bottom' or 'top', got '{bc_level}'")
-    
-    # ------------------------------------------------------------------
-    # 2. Horizontal gradients of w: dw/dx and dw/dy
-    #    FiniteDiff.grad() in 'cartesian' mode returns true physical
-    #    gradients (dw/dx in s^-1 for w in m/s and x in m).
-    #    In 'lat-lon' mode it scales by (R * cos(lat) * deg2rad)^-1.
-    # ------------------------------------------------------------------
-    dw_dx, dw_dy = fd.grad(w, dims=["X", "Y"])
- 
-    # ------------------------------------------------------------------
-    # 3. Vertical gradients of u_ag and v_ag
-    #    d(u_ag)/dz = (N^2 * dw/dx - 2*Q1) / f
-    #    d(v_ag)/dz = (N^2 * dw/dy - 2*Q2) / f
-    # ------------------------------------------------------------------
-    duag_dz = ((N2 * dw_dx) - (2.0 * Qx)) / f**2
-    dvag_dz = ((N2 * dw_dy) - (2.0 * Qy)) / f**2
- 
-    # ------------------------------------------------------------------
-    # 4. Vertical integration with the trapezoidal rule
-    #    scipy's cumulative_trapezoid(initial=0) sets the first level to
-    #    zero.  For bc_level='bottom' we reverse the Z axis so that the
-    #    deepest level is anchored to zero, then reverse back.
-    # ------------------------------------------------------------------
-    def _cumtrapz_xr(var, zdim, bc_level):
-        """
-        Integrate dv/dz along zdim using the cumulative trapezoidal rule.
- 
-        Parameters
-        ----------
-        dv_dz_da : xr.DataArray
-            Integrand — vertical gradient of u_ag or v_ag.
-        zdim : str
-            Name of the vertical dimension to integrate along.
-        bc_level : str
-            'bottom' anchors the deepest index to zero;
-            'top' anchors the shallowest index to zero.
-        """
-        # Move Z to leading axis for numpy operations
-        da  = var.transpose(zdim, ...)
-        arr = da.values        # shape: (nz, ...)
-        z   = var[zdim].values  # 1-D coordinate array
-        
-        if bc_level == "bottom":
-            # cumulative_trapezoid(initial=0) anchors index 0 to zero.
-            # For ocean grids stored deepest-first (z[0] = most negative
-            # depth), this directly gives u_ag = 0 at the bottom.
-            integrated = cumulative_trapezoid(arr, x=z, axis=0, initial=0)
-        else:  # 'top' — anchor the shallowest level (index -1) to zero
-            # Reverse Z, integrate (anchoring reversed index 0 = original
-            # index -1 = surface), then reverse back.
-            integ_r = cumulative_trapezoid(arr[::-1], x=z[::-1], axis=0, initial=0)
-            integrated = -integ_r[::-1]
- 
-        # Re-wrap preserving all coordinates and restore dimension order
-        result = xr.DataArray(integrated, coords=da.coords, dims=da.dims)
-        return result
- 
-    u_ag = _cumtrapz_xr(duag_dz, zdim, bc_level).transpose(*w.dims)
-    v_ag = _cumtrapz_xr(dvag_dz, zdim, bc_level).transpose(*w.dims)
+    wb = xr.zeros_like(FQ.isel(depth=0, drop=True))
+    out = {}
+    attrs = {'bottom': bottom}
 
-    ds_out = xr.Dataset({"u_ag": u_ag, "v_ag": v_ag, "w_QG": w})
- 
-    return ds_out
+    if bottom == 'kinematic':
+        if vel is None or H is None or N2 is None:
+            raise ValueError("bottom = 'kinematic' needs vel, H and N2")
+        kb, zb, has_bottom = _bottom_level(FQ)
+        h = H.reindex_like(zb, method='nearest').load()
+        # the forcing ends at the seafloor (not at the artificial level below the deepest GEM level)
+        seafloor = ((zb < h) & has_bottom).load()
+        ub = vel.u.isel(depth=(kb - 1).clip(0)).drop_vars('depth', errors='ignore')
+        vb = vel.v.isel(depth=(kb - 1).clip(0)).drop_vars('depth', errors='ignore')
+        h_slope = h if H_slope is None else H_slope.reindex_like(zb, method='nearest').load()
+        dhdx, dhdy = grid.gradient(h_slope, ['X', 'Y'])
+        wb = (ub * dhdx + vb * dhdy).where(seafloor, 0).fillna(0).transpose(
+            'time', 'latitude', 'longitude').load()
+
+        # lifting field: w_b at the bottom level, decaying upward, so that its grid-scale structure
+        # (from the topography) stays near the bottom
+        w_lift = (wb * np.exp(-(FQ.depth - zb) / decay_scale)).where(FQ.depth >= zb, wb)
+        w_lift = w_lift.transpose(*dims).load()
+        # omega operator applied to w_lift: f(lat)^2 d2/dz2 (same second difference as the solver) + N2 lap_h
+        f_lat = 2 * 7.292e-5 * np.sin(np.deg2rad(FQ.latitude))
+        dz = float(abs(FQ.depth.diff('depth')).median())
+        d2z = (w_lift.shift(depth=1) - 2 * w_lift + w_lift.shift(depth=-1)) / dz**2
+        Lw = (f_lat**2 * d2z + N2 * grid.laplacian(w_lift)).fillna(0)
+        FQ = (FQ - Lw).transpose(*dims)
+        icbc = (icbc - w_lift)
+        if mask_topo is not None:
+            icbc = icbc.where(~mask_topo, 0)
+        icbc = icbc.transpose(*dims)
+        out['w_lift'] = w_lift
+        attrs['seafloor_fraction'] = float(seafloor.mean())
+
+    out.update(FQ=FQ.load(), icbc=icbc.load(), wb=wb.rename(None))
+    return xr.Dataset(out, attrs=attrs)
+
+
