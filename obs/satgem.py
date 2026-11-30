@@ -1,11 +1,14 @@
 import gsw
+import pygamma_n
 import numpy as np
 import xarray as xr
 from scipy.interpolate import UnivariateSpline
+import pygamma_n
+from joblib import Parallel, delayed
 
 from oceanpy.tools.netcdf import retrieve_attrs
 
-__all__ = ['teos_from_insitu', 'connect_ssh_to_dynh', 'construct_gem', 'construct_satgem']
+__all__ = ['teos_from_insitu', 'neutral_density', 'connect_ssh_to_dynh', 'construct_gem', 'construct_satgem']
 
 # ---------------------------------------------------------------------------
 # Equation of state  →  SA, CT, rho
@@ -72,6 +75,67 @@ def teos_from_insitu(ds,
     
     return hydro
 
+# neutral density (Jackett and McDougall, 1997)
+# using: https://currents.soest.hawaii.edu/git/Oceanography_Tools/pygamma
+# See also: http://www.teos-10.org/preteos10_software/neutral_density.html
+def _gamman(s, t, p, lon_val, lats):
+    """s, t: (lat, pressure) numpy arrays for one (time, lon)."""
+    gamma, _, _ = pygamma_n.gamma_n(
+        np.ma.masked_invalid(s),
+        np.ma.masked_invalid(t),
+        p,
+        np.full(lats.shape, lon_val),
+        lats,
+    )
+    return np.ma.filled(gamma, np.nan)
+
+
+def neutral_density(ds, variables=('CT', 'SA'), dimensions=('time', 'longitude', 'latitude', 'pressure'), ncpus=-1):
+    """
+    Neutral density (gamma_n) from Absolute Salinity and Conservative Temperature.
+
+    SA, CT : xarray DataArrays with dims including time_dim, lon, lat, p
+    lon, lat, p : 1D DataArrays (coordinates), e.g. satgem.longitude, satgem.latitude,
+                  satgem.pressure (dbar)
+    Returns a DataArray with the same dims/order as CT.
+    """
+
+    CT, SA = ds[variables[0]], ds[variables[1]]
+    lon, lat, p = ds[dimensions[1]], ds[dimensions[2]], ds[dimensions[3]]
+    
+    # In-situ temperature and practical salinity (aligned by dimension name)
+    T = gsw.t_from_CT(SA, CT, p)
+    SP = gsw.SP_from_SA(SA, p, lon, lat)
+
+    # Fix dim order once, convert to numpy once
+    SP = SP.transpose(*dimensions).values
+    T = T.transpose(*dimensions).values
+    p = p.values
+    lon = lon.values
+    lat = lat.values
+
+    Nt, Nx = SP.shape[:2]
+    args = [(i, j) for i in range(Nt) for j in range(Nx)]
+
+    results = Parallel(n_jobs=ncpus)(
+        delayed(_gamman)(SP[i, j], T[i, j], p, lon[j], lat)
+        for i, j in args
+    )
+
+    gamma = np.stack(results).reshape(Nt, Nx, len(lat), len(p))
+
+    gamman = xr.DataArray(
+        gamma, dims=dimensions,
+        coords={d: SA[d] for d in dimensions},
+        name='gamman',
+    ).transpose(*CT.dims)
+
+    gamman.attrs['long_name'] = 'Neutral density (Jackett & McDougall 1997)'
+    gamman.attrs['units'] = 'kgm-3'
+    
+    return gamman
+
+
     # if density == 'rho':
     #     rho = gsw.rho(SA, CT, p)
     #     rho.name = 'rho'
@@ -84,22 +148,28 @@ def teos_from_insitu(ds,
 # Connect SSH to GEM  →  SSH, TEOS10, Stream function (Dynamic Height)
 # ---------------------------------------------------------------------------
 def connect_ssh_to_dynh(
-    ssh, streamfunc, 
-    variables=('adt', 'deltaD', 'g'),
+    ssh, streamfunc,
+    variables=('deltaD', 'g'),
     coordinates=('time', 'longitude', 'latitude', 'pressure'),
     dimensions=('profile', 'pressure')):
     
     try:
-        ssh = ssh[variables[0]]
+        ssh = ssh.get("adt", ssh.get("ADT", ssh))
     except AttributeError:
         pass
 
     # get SSH and DH at CTD locations
-    ssh_ctd = ssh.sel(
-        time=streamfunc[coordinates[0]], longitude=streamfunc[coordinates[1]], latitude=streamfunc[coordinates[2]], method='nearest').values
-    p_idx = np.isfinite(streamfunc[variables[1]]).all(dimensions[0]).argmax()
+    try:
+        ssh_ctd = ssh.sel(
+            time=streamfunc[coordinates[0]], 
+            longitude=streamfunc[coordinates[1]], 
+            latitude=streamfunc[coordinates[2]], method='nearest').values
+    except:
+        ssh_ctd = ssh.values
+    
+    p_idx = np.isfinite(streamfunc[variables[0]]).all(dimensions[0]).argmax()
     print('p_0 closest to surface: %s' % streamfunc[coordinates[3]].isel({dimensions[1]: p_idx}).values)
-    D = streamfunc[variables[1]].isel({dimensions[1]: p_idx}) / streamfunc[variables[2]].isel({dimensions[1]: p_idx})
+    D = streamfunc[variables[0]].isel({dimensions[1]: p_idx}) / streamfunc[variables[1]].isel({dimensions[1]: p_idx})
 
     # relation between SSH and DH (y = ax + b)
     mask = np.isfinite(ssh_ctd) & np.isfinite(D)
@@ -111,7 +181,7 @@ def connect_ssh_to_dynh(
     return coeffs, D
 
 def construct_gem(
-    hydro, D, window_frac=0.1, smooth_fac=2,
+    hydro, D, minobs=None, window_frac=None, smooth_fac=None,
     variables=('CT', 'SA'),
     coordinates=('time', 'longitude', 'latitude', 'pressure'),
     dimensions=('profile', 'pressure')):
@@ -120,6 +190,7 @@ def construct_gem(
     # if minobs is None:
     npf = len(hydro[dimensions[0]])
     splines = {}
+    nobs = {}
     for p in hydro[coordinates[3]].values:
         p = int(p)
         splines[p] = {}
@@ -132,25 +203,35 @@ def construct_gem(
             x, y = x_raw[sort_idx], y_raw[sort_idx]
             n = len(x)
 
-            if n >= 0.1 * npf:
-                if var in ['CT', 'SA']:
-                    splines[p][var] = UnivariateSpline(x, y)
-                else:
-                    window = max(5, int(round(n * window_frac)))
-                    local_std = np.empty(n)
-                    half = window // 2
-                    for i in range(n):
-                        lo, hi = max(0, i - half), min(n, i + half+1)
-                        local_std[i] = np.std(y[lo:hi])
-                    # guard against both zero and absurdly tiny local_std blowing up weights
-                    floor = max(1e-6, 0.01 * np.nanstd(y))
-                    local_std = np.clip(local_std, floor, None)  # avoid divide-by-zero
-                    weight = 1.0 / local_std
-                    
-                    splines[p][var] = UnivariateSpline(x, y, w=weight, s=smooth_fac*len(weight))
-            else:
-                splines[p][var] = None
+            minobs = minobs if minobs is not None else 0.05 * npf
+            if n >= minobs:
+                # if var in ['CT', 'SA']:
+                #     splines[p][var] = UnivariateSpline(x, y)
+                # else:
 
+                window_frac = window_frac if window_frac is not None else 0.1
+                window = max(5, int(round(n * window_frac)))
+                local_std = np.empty(n)
+                half = window // 2
+                for i in range(n):
+                    lo, hi = max(0, i - half), min(n, i + half+1)
+                    local_std[i] = np.std(y[lo:hi])
+                
+                # guard against both zero and absurdly tiny local_std blowing up weights
+                floor = max(1e-6, 0.01 * np.nanstd(y))
+                local_std = np.clip(local_std, floor, None)  # avoid divide-by-zero
+                weight = 1.0 / local_std
+
+                smooth_fac = smooth_fac if smooth_fac is not None else 2
+                splines[p][var] = UnivariateSpline(x, y, w=weight, s=smooth_fac*len(weight))
+                
+                nobs[p] = n
+
+    p_max = max(nobs.keys())
+    print('p_max of static GEM: %s dbar, with %s of datapoints to fit spline' %(p_max, nobs[p_max]))
+    
+    # remove pressures with no splines from dict
+    splines = {k: v for k, v in splines.items() if v != {}}
     return splines
 
 def construct_satgem(
@@ -158,10 +239,7 @@ def construct_satgem(
     variables=('CT', 'SA'), 
     coordinates=('time', 'longitude', 'latitude', 'pressure')):
 
-    try:
-        ssh = ssh['adt']
-    except AttributeError:
-        pass
+    ssh = ssh.get("adt", ssh.get("ADT", ssh))
     
     # find dynamic height values from relation (y=ax+b) with ADT
     D_ssh = xr.apply_ufunc(np.polyval, coeffs, ssh, dask="parallelized", output_dtypes=[ssh.dtype])
