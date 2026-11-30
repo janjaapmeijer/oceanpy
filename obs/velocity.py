@@ -10,9 +10,9 @@ GeostrophicVelocity
     Geostrophic velocity from SSH (adt), dynamic height anomaly (deltaD),
     or both combined.  The mode is determined by which inputs are provided:
  
-      adt only   → barotropic surface geostrophic velocity
+      adt only   → surface absolute geostrophic velocity
       deltaD only → baroclinic shear only (no surface reference)
-      adt + deltaD → combined: barotropic + baroclinic shear
+      adt + deltaD → combined: barotropic + baroclinic shear geostrophic velocities
  
 GradientWindVelocity
     Gradient wind correction applied on top of GeostrophicVelocity.
@@ -36,7 +36,10 @@ __all__ = [
     'StreamFunction',
     'GeostrophicVelocity',
     'GradientWindVelocity',
-    'streamfunction',
+    'dyn_hght_anomaly',
+    'w_from_gradientwind',
+    'ageostrophic_velocity_from_omega',
+    'decompose_vel_wrt_ssh'
 ]
  
 # ---------------------------------------------------------------------------
@@ -47,17 +50,12 @@ def _broadcast_fcor(lat: xr.DataArray, like: xr.DataArray) -> xr.DataArray:
     """
     Coriolis parameter broadcast to the shape of `like`.
     """
-
-    fcor = xr.DataArray(coriolis(lat.values), coords=lat.coords, dims=lat.dims)
-    fcor, _ = xr.broadcast(fcor, like)
-    return fcor
+    return xr.DataArray(coriolis(lat.values), coords=lat.coords, dims=lat.dims)
  
  
 def _broadcast_gravity(lat: xr.DataArray, like: xr.DataArray) -> xr.DataArray:
     """Surface gravity broadcast to the shape of `like`."""
-    g = xr.DataArray(grav(lat.values, p=0), coords=lat.coords, dims=lat.dims)
-    g, _ = xr.broadcast(g, like)
-    return g
+    return xr.DataArray(grav(lat.values, p=0), coords=lat.coords, dims=lat.dims)
  
  
 # def _smooth(field: xr.DataArray, method: str | None, window: int) -> xr.DataArray:
@@ -259,20 +257,20 @@ class GeostrophicVelocity:
     The computation mode is determined by which fields are supplied:
  
     ``adt`` only
-        Barotropic surface geostrophic velocity.
+        Surface absolute geostrophic velocity.
         u = -(g/f) ∂η/∂y,  v = (g/f) ∂η/∂x
         Result has no pressure dimension.
  
     ``deltaD`` only
-        Baroclinic shear velocity without a surface reference.
+        Baroclinic shear geostrophic velocity without a surface reference.
         u = -(1/f) ∂ΔD/∂y,  v = (1/f) ∂ΔD/∂x
         Result has the same dimensions as deltaD (includes pressure).
  
     ``adt`` + ``deltaD``
         Combined barotropic + baroclinic.
-        u_total = u_barotropic + u_baroclinic
-        At pressure=0 the barotropic (satellite) values are substituted
-        directly because CTD data is typically unreliable at the surface.
+        u_absolute = u_barotropic + u_baroclinic
+        At pressure=0 the surface absolute geostrophic (satellite) velocities are 
+        substituted directly because CTD data is typically unreliable at the surface.
  
     Parameters
     ----------
@@ -311,7 +309,8 @@ class GeostrophicVelocity:
                           if adt    is not None else None
         self._sf_deltaD = StreamFunction(deltaD, grid, smooth=smooth) \
                           if deltaD is not None else None
- 
+        # self._sf_combined = None
+        # self._smooth = smooth
         self._result = None   # cached Dataset
  
     # ------------------------------------------------------------------
@@ -320,11 +319,11 @@ class GeostrophicVelocity:
  
     @property
     def mode(self) -> str:
-        """One of 'barotropic', 'baroclinic', or 'combined'."""
+        """One of 'surface', 'baroclinic', or 'combined'."""
         if self._sf_adt is not None and self._sf_deltaD is not None:
             return 'combined'
         if self._sf_adt is not None:
-            return 'barotropic'
+            return 'surface'
         return 'baroclinic'
  
     def compute(self, verbose=True) -> xr.Dataset:
@@ -364,30 +363,30 @@ class GeostrophicVelocity:
             "           https://beal-agulhas.earth.miami.edu/teaching/courses/lecture-twelve/"
         )
  
-        if self.mode == 'barotropic':
+        if self.mode == 'surface':
             if verbose:
-                print("GeostrophicVelocity [barotropic mode]\n"
-                      "  u = -(g/f) dη/dy,  v = (g/f) dη/dx\n"
+                print("GeostrophicVelocity [surface mode]\n"
+                      "  ug = -(g/f) dη/dy,  vg = (g/f) dη/dx\n"
                       "  Source: SSH/ADT from satellite altimetry\n"
                       + _REFS)
-            self._result = self._barotropic()
+            self._result = self._surface(self._sf_adt)
  
         elif self.mode == 'baroclinic':
             if verbose:
                 print("GeostrophicVelocity [baroclinic mode]\n"
-                      "  u = -(1/f) dΔD/dy,  v = (1/f) dΔD/dx\n"
+                      "  ug = -(1/f) dΔD/dy,  vg = (1/f) dΔD/dx\n"
                       "  Source: dynamic height anomaly (https://www.teos-10.org/pubs/gsw/html/gsw_geo_strf_dyn_height.html)\n"
                       + _REFS)
-            self._result = self._baroclinic()
+            self._result = self._baroclinic(self._sf_deltaD)
  
         else:
             if verbose:
                 print("GeostrophicVelocity [combined mode]\n"
-                      "  u_total = u_baroclinic(ΔD(T,S)) + u_barotropic(SSH)\n"
-                      "  u_total = -(1/f) dΔD/dy - (g/f) dη/dy,\n"
-                      "  v_total =  (1/f) dΔD/dx + (g/f) dη/dx\n"
+                      "  ug_absolute = ug_baroclinic(ΔD(T,S)) + ug_surface(SSH)\n"
+                      "  ug_absolute = -(1/f) dΔD/dy - (g/f) dη/dy,\n"
+                      "  vg_absolute =  (1/f) dΔD/dx + (g/f) dη/dx\n"
                       "  \n"
-                      "  surface (p=0)                  : barotropic substituted directly\n"
+                      "  surface (p=0)                  : surface geostrophic substituted\n"
                       "  below dyn. height ref. level   : masked as NaN\n"
                       "  \n"
                       "  Source:    - dynamic height anomaly (https://www.teos-10.org/pubs/gsw/html/gsw_geo_strf_dyn_height.html)\n"
@@ -405,11 +404,31 @@ class GeostrophicVelocity:
     @property
     def streamfunc(self) -> StreamFunction:
         """
-        Primary StreamFunction — adt if available, otherwise deltaD.
-        Used by GradientWindVelocity to access curvature and orientation.
+        StreamFunction, used by GradientWindVelocity to access curvature and orientation.
         """
+        # TODO; combine ADT with deltaD streamlines to have one streamline variable (phi)
+        # so that functions line `curvature` are consistent throughout the water column
         return self._sf_adt if self._sf_adt is not None else self._sf_deltaD
- 
+
+        # if self._sf_adt is None:
+        #     return self._sf_deltaD
+        # if self._sf_deltaD is None:
+        #     return self._sf_adt
+        # if self._sf_combined is None:
+        #     deltaD  = self._sf_deltaD.field
+        #     adt = self._sf_adt.field
+
+        #     dims = deltaD.dims
+        #     vert_dim = next((d for d in ('pressure', 'depth') if d in dims), None)
+        #     if vert_dim is None:
+        #         raise ValueError("deltaD must have a 'pressure' or 'depth' dimension")
+
+        #     combined = xr.where(deltaD[vert_dim] == 0, adt, deltaD, keep_attrs=True)
+        #     combined = combined.transpose(*deltaD.dims)
+
+        #     self._sf_combined = StreamFunction(combined, self.grid, smooth=self._smooth)
+        #     return self._sf_combined
+
     @property
     def fcor(self) -> xr.DataArray:
         """Coriolis parameter broadcast to the primary field's grid."""
@@ -424,62 +443,8 @@ class GeostrophicVelocity:
     # ------------------------------------------------------------------
     # Internal computation modes
     # ------------------------------------------------------------------
- 
-    def _barotropic(self) -> xr.Dataset:
+    def _surface(self, sf: StreamFunction) -> xr.Dataset:
         """u = -(g/f) ∂η/∂y,  v = (g/f) ∂η/∂x"""
-        sf   = self._sf_adt
-        lat  = sf.field[self.lat_name]
-        fcor = _broadcast_fcor(lat, sf.field)
-        g    = _broadcast_gravity(lat, sf.field)
- 
-        ug = -(g / fcor) * sf.dfdy
-        vg =  (g / fcor) * sf.dfdx
-        return self._package(ug, vg)
- 
-    def _baroclinic(self) -> xr.Dataset:
-        """u = -(1/f) ∂ΔD/∂y,  v = (1/f) ∂ΔD/∂x  (no surface reference)."""
-        sf   = self._sf_deltaD
-        lat  = sf.field[self.lat_name]
-        fcor = _broadcast_fcor(lat, sf.field)
- 
-        ug = -(1 / fcor) * sf.dfdy
-        vg =  (1 / fcor) * sf.dfdx
-        return self._package(ug, vg)
- 
-    def _combined(self) -> xr.Dataset:
-        """
-        Barotropic + baroclinic shear where CTD coverage exists.
- 
-        Three zones (in order of priority):
-          1. pressure=0 (surface):            barotropic (satellite) always.
-          2. CTD-valid levels:                barotropic + baroclinic shear.
-          3. Outside CTD / below ref. level:  NaN
-        """
-
-        barot_ds = self._barotropic_from(self._sf_adt)
-        baroc_ds   = self._baroclinic_from(self._sf_deltaD)
-
-        # broadcast barotropic to the full 3-D grid
-        ug_ref = barot_ds['ug'].broadcast_like(baroc_ds['ug'])
-        vg_ref = barot_ds['vg'].broadcast_like(baroc_ds['vg'])
-
-        ug_total = ug_ref + baroc_ds['ug']
-        vg_total = vg_ref + baroc_ds['vg']
-
-        # combine only where baroclinic is valid; elsewhere NaN
-        ctd_valid = np.isfinite(baroc_ds['ug']) & np.isfinite(baroc_ds['vg'])
-        ug_total  = xr.where(ctd_valid, ug_total, np.nan)
-        vg_total  = xr.where(ctd_valid, vg_total, np.nan)
-
-        # surface level: always use satellite regardless of CTD coverage
-        if 'pressure' in self._sf_deltaD.field.dims:
-            at_surface = self._sf_deltaD.field['pressure'] == 0
-            ug_total   = xr.where(at_surface, ug_ref, ug_total)
-            vg_total   = xr.where(at_surface, vg_ref, vg_total)
-
-        return self._package(ug_total, vg_total)
- 
-    def _barotropic_from(self, sf: StreamFunction) -> xr.Dataset:
         lat  = sf.field[self.lat_name]
         fcor = _broadcast_fcor(lat, sf.field)
         g    = _broadcast_gravity(lat, sf.field)
@@ -487,12 +452,100 @@ class GeostrophicVelocity:
         vg   =  (g / fcor) * sf.dfdx
         return self._package(ug, vg)
  
-    def _baroclinic_from(self, sf: StreamFunction) -> xr.Dataset:
+    def _baroclinic(self, sf: StreamFunction) -> xr.Dataset:
+        """u = -(1/f) ∂ΔD/∂y,  v = (1/f) ∂ΔD/∂x  (baroclinic shear)."""
         lat  = sf.field[self.lat_name]
         fcor = _broadcast_fcor(lat, sf.field)
         ug   = -(1 / fcor) * sf.dfdy
         vg   =  (1 / fcor) * sf.dfdx
         return self._package(ug, vg)
+     
+    # def _surface(self) -> xr.Dataset:
+    #     """u = -(g/f) ∂η/∂y,  v = (g/f) ∂η/∂x"""
+    #     sf   = self._sf_adt
+    #     lat  = sf.field[self.lat_name]
+    #     fcor = _broadcast_fcor(lat, sf.field)
+    #     g    = _broadcast_gravity(lat, sf.field)
+ 
+    #     ug = -(g / fcor) * sf.dfdy
+    #     vg =  (g / fcor) * sf.dfdx
+    #     return self._package(ug, vg)
+ 
+    # def _baroclinic(self) -> xr.Dataset:
+    #     """u = -(1/f) ∂ΔD/∂y,  v = (1/f) ∂ΔD/∂x  (no surface reference)."""
+    #     sf   = self._sf_deltaD
+    #     lat  = sf.field[self.lat_name]
+    #     fcor = _broadcast_fcor(lat, sf.field)
+ 
+    #     ug = -(1 / fcor) * sf.dfdy
+    #     vg =  (1 / fcor) * sf.dfdx
+    #     return self._package(ug, vg)
+ 
+    def _combined(self) -> xr.Dataset:
+        """
+        Barotropic + baroclinic shear where CTD coverage exists.
+ 
+        Three zones (in order of priority):
+          1. pressure=0 (surface):            surface geostrophic velocity (satellite).
+          2. CTD-valid levels:                barotropic + baroclinic shear.
+          3. Outside CTD / below ref. level:  NaN
+        """
+
+        dims = self._sf_deltaD.field.dims
+        vert_dim = next((d for d in ('pressure', 'depth') if d in dims), None)
+        if vert_dim is None:
+            raise ValueError("deltaD must have a 'pressure' or 'depth' dimension")
+        
+        surf_ds = self._surface(self._sf_adt)
+        baroc_ds   = self._baroclinic(self._sf_deltaD)
+        ug_bc, vg_bc = baroc_ds['ug'], baroc_ds['vg']
+
+        # broadcast surface field to the full 3-D grid
+        ug_ref = surf_ds['ug'].broadcast_like(ug_bc)
+        vg_ref = surf_ds['vg'].broadcast_like(vg_bc)
+
+        # shallowest valid velocity along the vertical per profile
+        def _rel_to_shallowest(v):
+            return v - v.bfill(vert_dim).isel({vert_dim: 0}, drop=True)
+
+        # reference velocity field to p_ref=0: v_bc = v(z) - v(0)
+        ug_rel = _rel_to_shallowest(ug_bc)
+        vg_rel = _rel_to_shallowest(vg_bc)
+        ug_abs = ug_ref + ug_rel
+        vg_abs = vg_ref + vg_rel
+
+        # fill NaN surface values with satellite velocity there
+        gap_u = ug_bc.isnull() & ug_bc.bfill(vert_dim).notnull()
+        gap_v = vg_bc.isnull() & vg_bc.bfill(vert_dim).notnull()
+        ug_abs = xr.where(gap_u, ug_ref, ug_abs).transpose(*ug_bc.dims)
+        vg_abs = xr.where(gap_v, vg_ref, vg_abs).transpose(*vg_bc.dims)
+
+        # combine only where baroclinic is valid; elsewhere NaN
+        ctd_valid = (np.isfinite(ug_bc) & np.isfinite(vg_bc)) | gap_u | gap_v
+        ug_abs  = xr.where(ctd_valid, ug_abs, np.nan)
+        vg_abs  = xr.where(ctd_valid, vg_abs, np.nan)
+
+        # surface level: always use satellite regardless of CTD coverage
+        at_surface = self._sf_deltaD.field[vert_dim] == 0
+        ug_abs   = xr.where(at_surface, ug_ref, ug_abs).transpose(*ug_bc.dims)
+        vg_abs   = xr.where(at_surface, vg_ref, vg_abs).transpose(*vg_bc.dims)
+
+        # deepest valid velocity per profile (assumes vertical sorted surface-first)
+        def _rel_to_deepest(v):
+            return v - v.ffill(vert_dim).isel({vert_dim: -1}, drop=True)
+
+        # strong at surface, ~0 at deepest valid level
+        ug_bc_deep = _rel_to_deepest(ug_bc)
+        vg_bc_deep = _rel_to_deepest(vg_bc)
+        ug_bt = ug_abs - ug_bc_deep.bfill(vert_dim)
+        vg_bt = vg_abs - vg_bc_deep.bfill(vert_dim)
+
+        return xr.Dataset({
+            'ug': ug_abs, 'vg': vg_abs,
+            'ugbc': ug_bc_deep, 'vgbc': vg_bc_deep,
+            'ugbt': ug_bt, 'vgbt': vg_bt,
+            })
+        # return self._package(ug_abs, vg_abs)
  
     @staticmethod
     def _package(ug: xr.DataArray, vg: xr.DataArray) -> xr.Dataset:
@@ -500,8 +553,7 @@ class GeostrophicVelocity:
             ug = ug[list(ug.data_vars)[0]]
         if isinstance(vg, xr.Dataset):
             vg = vg[list(vg.data_vars)[0]]
-        Vg = np.sqrt(ug**2 + vg**2)
-        return xr.Dataset({'ug': ug, 'vg': vg, 'Vg': Vg})
+        return xr.Dataset({'ug': ug, 'vg': vg})
  
  
 # ---------------------------------------------------------------------------
@@ -554,9 +606,9 @@ class GradientWindVelocity:
                  smooth=None):
  
         if geostrophic is not None:
-            self.geo = geostrophic
+            self.geostrophic = geostrophic
         elif adt is not None or deltaD is not None:
-            self.geo = GeostrophicVelocity(
+            self.geostrophic = GeostrophicVelocity(
                 grid, adt=adt, deltaD=deltaD,
                 lat_name=lat_name, lon_name=lon_name,
                 smooth=smooth,
@@ -569,9 +621,8 @@ class GradientWindVelocity:
  
     # ------------------------------------------------------------------
     # Public API
-    # ------------------------------------------------------------------
- 
-    def compute(self) -> xr.Dataset:
+    # ------------------------------------------------------------------ 
+    def compute(self, verbose=True) -> xr.Dataset:
         """
         Compute gradient wind velocities.
  
@@ -582,12 +633,31 @@ class GradientWindVelocity:
         """
         if self._result is not None:
             return self._result
- 
-        geo_ds = self.geo.compute()
-        Vg     = geo_ds['Vg']
-        kappa  = self.geo.curvature
-        fcor   = self.geo.fcor
-        # orient = self.geo.streamfunc.orientation
+        
+        _REFS = (
+            "  Theory : Holton (2004), An Introduction to Dynamic Meteorology, Ch. 3.2\n"
+            "  V = -(f/R)/2 ± ((f^2/R^2)/4 + f*R*Vg)^(1/2)\n"
+        )
+        
+        if self.geostrophic.mode == 'surface' and verbose:
+            print("GradientWindVelocity [surface mode]\n"
+                    "  Source: SSH/ADT from satellite altimetry\n"
+                    + _REFS)
+        if self.geostrophic.mode == 'baroclinic' and verbose:
+            print("GradientWindVelocity [baroclinic mode]\n"
+                    "  Source: dynamic height anomaly (https://www.teos-10.org/pubs/gsw/html/gsw_geo_strf_dyn_height.html)\n"
+                    + _REFS)
+        if self.geostrophic.mode == 'combined' and verbose:
+            print("GradientWindVelocity [combined mode]\n"
+                    "  Source:    - dynamic height anomaly (https://www.teos-10.org/pubs/gsw/html/gsw_geo_strf_dyn_height.html)\n"
+                    "             - SSH/ADT from satellite altimetry\n"
+                    + _REFS)
+
+        geo_ds = self.geostrophic.compute(verbose=verbose)
+        Vg     = np.sqrt(geo_ds['ug']**2 + geo_ds['vg']**2) # geo_ds['Vg']
+        kappa  = self.geostrophic.curvature
+        fcor   = self.geostrophic.fcor
+        # orient = self.geostrophic.streamfunc.orientation
         orient = np.arctan2(geo_ds['vg'], geo_ds['ug'])
  
         # radius of curvature — masked where κ = 0
@@ -623,19 +693,207 @@ class GradientWindVelocity:
         # uagw.name = 'uagw'; vagw.name = 'vagw'; kappa.name = 'kappa'
  
         self._result = xr.Dataset({
-            'ugw': ugw, 'vgw': vgw, 'Vgw': Vgw,
+            'ugw': ugw, 'vgw': vgw,
             'uagw': uagw, 'vagw': vagw,
             'kappa': kappa,
         })
         return self._result
  
-    @property
-    def geostrophic(self) -> xr.Dataset:
-        """The underlying geostrophic velocity Dataset."""
-        return self.geo.compute()
+# ---------------------------------------------------------------------------
+# Vertical velocity from the gradient wind
+# ---------------------------------------------------------------------------
+ 
+def w_from_gradientwind(grid, gw_vel, vdim='depth', bc='surface', z_pos='up'):
+    """
+    Vertical velocity from the continuity equation applied to the
+    gradient wind velocity (incompressible flow):
+ 
+        dw/dz = -(du/dx + dv/dy)  =>  w(z) = w(z_ref) - int_{z_ref}^{z} div dz'
+ 
+    The horizontal divergence uses Grid.divergence, so the
+    spherical curvature term -v*tan(phi)/R is included.
+ 
+    Parameters
+    ----------
+    grid : Grid
+    gw_vel : xr.Dataset
+        Gradient wind components ugw, vgw (m/s).
+    vdim : str
+        Name of the vertical dimension (default 'depth').
+    bc : 'surface' | 'bottom'
+        Level where w = 0.  'surface' integrates downwards from the
+        shallowest level, 'bottom' upwards from the deepest level.
+    z_pos: 'down' | 'up'
+        Sign convention of the vertical coordinate values. 
+        'up' means depth = 0, -5, -10, ...
+    mask_topo : xr.DataArray of bool, optional
+        True where cells are invalid (seafloor/land).
+    
+    Returns
+    -------
+    xr.DataArray
+        w in m/s
+ 
+    Notes
+    -----
+    * w is 0 at the first (surface) or last (bottom) level of the grid.  If
+      the shallowest level is not at 0 m, w there is set to 0 rather than
+      the true surface value.
+    """
 
+    if bc not in ('surface', 'bottom'):
+        raise ValueError("bc must be 'surface' or 'bottom'")
+    if z_pos not in ('down', 'up'):
+        raise ValueError("z_pos must be 'down' or 'up'")
 
-def streamfunction(
+    # aooky continuity equation
+    ugw, vgw = gw_vel['ugw'], gw_vel['vgw'] 
+    div   = grid.divergence(ugw, vgw).fillna(0.0)
+ 
+    # order the column so the reference level (w = 0) comes first.
+    ascending = (bc == 'surface') == (z_pos == 'down')
+    div = div.sortby(vdim, ascending=ascending)
+    sign = 1.0 if z_pos == 'down' else -1.0
+    w = sign * div.cumulative_integrate(vdim)
+
+    # order dimensions and fill topography with 0
+    w = w.sel({vdim: ugw[vdim].values}).transpose(*ugw.dims)
+    
+    w.name = 'wgw'
+    w.attrs.update(long_name='vertical velocity from gradient wind',
+                   units='m s-1', positive='up', reference_level=bc)
+    
+    return w
+
+def ageostrophic_velocity_from_omega(grid, w, mParams, Qvector, boundary='surface', iParams=None):
+    """
+    Diagnose the horizontal ageostrophic wind (u_ag, v_ag) by integrating
+    the vertical-shear relations of Hoskins et al. (1978), eq. (5):
+
+        du_ag/dz = (N^2 dw/dx - 2 Qx) / f^2
+        dv_ag/dz = (N^2 dw/dy - 2 Qy) / f^2
+
+    The shear does not determine the depth-independent (barotropic) part; `boundary` selects it:
+
+    - 'bottom': u_ag = 0 at the bottom of each column (integration from the bottom up). Consistent
+      with continuity only for dw/dz = 0 at the bottom, not for w = 0 or the kinematic condition;
+    - 'surface': u_ag = 0 at the surface;
+    - 'zero_mean': zero depth mean over the water column. With w = 0 at surface and bottom this is
+      the choice consistent with continuity, du/dx + dv/dy + dw/dz = 0 at every depth;
+    - 'poisson': zero-mean shear part u_bc plus a depth-mean potential flow u_mean = grad(phi)
+      chosen so that continuity holds on average over each water column:
+          laplacian(phi) = - < div(u_bc) + dw/dz >_z        (phi = 0 at the lateral boundaries)
+      This includes a non-zero bottom vertical velocity (through dw/dz) and removes the column-mean
+      continuity error of the shear (e.g. from f0 in the shear relation vs f(lat) in the omega
+      equation).
+
+    Parameters
+    ----------
+    w : xr.DataArray
+        Vertical velocity from the omega equation, dims (time, depth, latitude, longitude);
+        NaN outside the water column.
+    grid : Grid
+        Configured Grid object
+    mParams : dict
+        Physical parameters: {'N2': <depth profile>, 'f0': <scalar/profile>}.
+    Qvector : xr.Dataset with 'Qx', 'Qy'.
+    boundary : {'bottom', 'surface', 'zero_mean', 'poisson'}
+    iParams : dict, optional, iteration parameters of the Poisson inversion (xinvert).
+    """
+
+    N2, f0 = mParams['N2'], mParams['f0']
+    if boundary in ('zero_mean', 'poisson'):
+        # f(lat), as in the omega equation solved on the sphere (xinvert, coords='lat-lon'), so that
+        # div(du/dz) = -d2w/dz2 holds; the original options keep the constant f0
+        f0 = 2 * 7.2921e-5 * np.sin(np.deg2rad(w.latitude))
+
+    dwdx, dwdy = grid.gradient(w, dims=['X', 'Y'])
+    dudz = (N2 * dwdx - 2 * Qvector.Qx) / f0**2
+    dvdz = (N2 * dwdy - 2 * Qvector.Qy) / f0**2
+
+    dudz_f = dudz.fillna(0.0)
+    dvdz_f = dvdz.fillna(0.0)
+
+    if boundary == 'bottom':
+        uag = dudz_f.sortby('depth').cumulative_integrate('depth').sortby('depth', ascending=False)
+        vag = dvdz_f.sortby('depth').cumulative_integrate('depth').sortby('depth', ascending=False)
+    elif boundary in ('surface', 'zero_mean', 'poisson'):
+        uag = dudz_f.cumulative_integrate('depth')   # depth already surface-first (0 ... -4150)
+        vag = dvdz_f.cumulative_integrate('depth')
+    else:
+        raise ValueError(f"unknown boundary option: {boundary!r}")
+
+    if boundary in ('zero_mean', 'poisson'):
+        # water column: where w is defined, plus the surface level (w = 0 boundary, NaN in w)
+        wet = w.notnull()
+        surface = w.depth == w.depth.max()
+        wet = wet | (surface & wet.shift(depth=-1, fill_value=False))
+        dz = float(abs(w.depth.diff('depth')).median())
+        D = wet.sum('depth') * dz                                   # column thickness (m)
+        uag = uag - uag.where(wet).mean('depth')
+        vag = vag - vag.where(wet).mean('depth')
+
+        if boundary == 'poisson':
+            from xinvert import invert_Poisson
+            # column-mean continuity error of the baroclinic part (w = 0 at the surface level)
+            w0 = w.where(~(surface & wet), 0.0)
+            dudx, _ = grid.gradient(uag, dims=['X', 'Y'])
+            _, dvdy = grid.gradient(vag, dims=['X', 'Y'])
+            err = (dudx + dvdy + w0.differentiate('depth')).where(wet).mean('depth')
+            F = (-err).where(D > 0).transpose('time', 'latitude', 'longitude')
+            iP = {'BCs': ['fixed', 'fixed'], 'mxLoop': 5000, 'tolerance': 1e-9}
+            iP.update(iParams or {})
+            phi = invert_Poisson(F, dims=['latitude', 'longitude'], coords='lat-lon', iParams=iP)
+            dphidx, dphidy = grid.gradient(phi, dims=['X', 'Y'])
+            uag = uag + dphidx.where(D > 0)
+            vag = vag + dphidy.where(D > 0)
+
+        uag, vag = uag.where(wet), vag.where(wet)
+
+    return xr.Dataset({"uag": uag, "vag": vag})
+
+def decompose_vel_wrt_ssh(grid, ssh, vel, variables=('adt', 'u', 'v'), min_grad=1e-8):
+
+    """
+    Decompose a velocity field into components along and across SSH contours.
+
+    The SSH gradient is perpendicular to SSH contours, so it defines a local
+    frame at each grid point without tracing contours:
+
+        n = grad(eta) / |grad(eta)|          across-contour unit vector
+        t = sign(f) * (k x n)                along-contour unit vector
+          = sign(f) * (-n_y, n_x)
+
+    Velocity is projected onto this frame:
+
+        u_across = u.n = u*n_x + v*n_y
+        u_along  = u.t = u*t_x + v*t_y
+    """
+    
+    eta = ssh[variables[0]] if isinstance(ssh, xr.Dataset) else ssh
+    u, v = vel[variables[1]], vel[variables[2]]
+    
+    detadx, detady = grid.gradient(eta, ["X", "Y"])
+    
+    mag = np.hypot(detadx, detady)
+    mag = mag.where(mag > min_grad)          # mask flat regions
+
+    # unit vectors along-contour (tangent) and across-contour (normal)
+    nx, ny = detadx / mag, detady / mag
+    tx, ty = -ny, nx    
+    # flip in the Southern Hemisphere
+    sign = np.sign(ssh.latitude)
+    tx, ty = sign * tx, sign * ty
+
+    u_along  = u * tx + v * ty
+    v_across = u * nx + v * ny
+
+    data_vars = {'%s_along' %variables[1]: u_along, '%s_across' %variables[2]: v_across}
+    ds = xr.Dataset(data_vars)
+    
+    return ds#, (tx, ty), (nx, ny)
+
+def dyn_hght_anomaly(
     ds,
     variables=('CT', 'SA', 'p'),
     coordinates=('longitude', 'latitude', 'pressure'),
