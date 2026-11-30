@@ -143,7 +143,23 @@ class StreamFunction:
         self._smooth_spec = self._parse_smooth(smooth)
         self._dfdx        = None   # lazy
         self._dfdy        = None
- 
+
+    @classmethod
+    def from_gradients(cls, dfdx: xr.DataArray, dfdy: xr.DataArray, grid,
+                       field: xr.DataArray = None) -> 'StreamFunction':
+        """
+        Build a StreamFunction from precomputed first derivatives.
+
+        Use this when ∇ψ is known more reliably than ψ itself, e.g. the
+        combined SSH + ΔD geostrophic streamfunction, whose gradient is
+        (f·vg, -f·ug).  The gradients are taken as final: no smoothing or
+        masking is applied.  ``field`` is optional and informational only.
+        """
+        sf = cls(field, grid, smooth=None)
+        sf._dfdx = dfdx
+        sf._dfdy = dfdy
+        return sf
+
     # ------------------------------------------------------------------
     # Public properties — all lazy, computed on first access
     # ------------------------------------------------------------------
@@ -309,8 +325,7 @@ class GeostrophicVelocity:
                           if adt    is not None else None
         self._sf_deltaD = StreamFunction(deltaD, grid, smooth=smooth) \
                           if deltaD is not None else None
-        # self._sf_combined = None
-        # self._smooth = smooth
+        self._sf_combined = None   # lazy, combined mode only
         self._result = None   # cached Dataset
  
     # ------------------------------------------------------------------
@@ -405,29 +420,52 @@ class GeostrophicVelocity:
     def streamfunc(self) -> StreamFunction:
         """
         StreamFunction, used by GradientWindVelocity to access curvature and orientation.
+
+        surface / baroclinic mode: the ADT or ΔD stream function.
+
+        combined mode: a single full-depth geopotential stream function
+
+            Φ(z) = g·η + ΔD(z) - ΔD(z_shallowest)        (m² s⁻²)
+
+        whose gradient is the absolute geostrophic velocity at every level:
+
+            ∂Φ/∂x = f·vg,   ∂Φ/∂y = -f·ug.
+
+        It is built from the gradients of the combined velocities rather
+        than by differentiating Φ, so it inherits the surface substitution,
+        gap-filling and CTD mask of ``_combined`` exactly, and `curvature`
+        is consistent with (ug, vg) throughout the water column.
         """
-        # TODO; combine ADT with deltaD streamlines to have one streamline variable (phi)
-        # so that functions line `curvature` are consistent throughout the water column
-        return self._sf_adt if self._sf_adt is not None else self._sf_deltaD
+        if self.mode != 'combined':
+            return self._sf_adt if self._sf_adt is not None else self._sf_deltaD
 
-        # if self._sf_adt is None:
-        #     return self._sf_deltaD
-        # if self._sf_deltaD is None:
-        #     return self._sf_adt
-        # if self._sf_combined is None:
-        #     deltaD  = self._sf_deltaD.field
-        #     adt = self._sf_adt.field
+        if self._sf_combined is None:
+            geo  = self.compute(verbose=False)
+            ug, vg = geo['ug'], geo['vg']
+            fcor = _broadcast_fcor(ug[self.lat_name], ug)
+            dPhidx = ( fcor * vg).transpose(*ug.dims)
+            dPhidy = (-fcor * ug).transpose(*ug.dims)
+            self._sf_combined = StreamFunction.from_gradients(
+                dPhidx, dPhidy, self.grid, field=self._combined_field())
+        return self._sf_combined
 
-        #     dims = deltaD.dims
-        #     vert_dim = next((d for d in ('pressure', 'depth') if d in dims), None)
-        #     if vert_dim is None:
-        #         raise ValueError("deltaD must have a 'pressure' or 'depth' dimension")
-
-        #     combined = xr.where(deltaD[vert_dim] == 0, adt, deltaD, keep_attrs=True)
-        #     combined = combined.transpose(*deltaD.dims)
-
-        #     self._sf_combined = StreamFunction(combined, self.grid, smooth=self._smooth)
-        #     return self._sf_combined
+    def _combined_field(self) -> xr.DataArray:
+        """
+        Φ = g·η + ΔD - ΔD(shallowest valid level), with g·η at the surface.
+        Informational: derivatives of the combined StreamFunction come from
+        the velocities, not from differentiating this field.
+        """
+        deltaD = self._sf_deltaD.field
+        vert_dim = next((d for d in ('pressure', 'depth') if d in deltaD.dims), None)
+        adt  = self._sf_adt.field
+        g    = _broadcast_gravity(adt[self.lat_name], adt)
+        geta = (g * adt).broadcast_like(deltaD)
+        Phi  = geta + deltaD - deltaD.bfill(vert_dim).isel({vert_dim: 0}, drop=True)
+        Phi  = xr.where(deltaD[vert_dim] == 0, geta, Phi).transpose(*deltaD.dims)
+        Phi.name = 'Phi'
+        Phi.attrs.update(units='m2 s-2',
+                         long_name='geopotential streamfunction (g*adt + deltaD rel. to surface)')
+        return Phi
 
     @property
     def fcor(self) -> xr.DataArray:
