@@ -3,9 +3,12 @@
 import pyproj
 import numpy as np
 
+from oceanpy.constants import R_EARTH
+
 __all__ = ['haversine', 'vincenty',
            'rotatexy', 'bearing_to_standard',
-           'cartesian_to_polar', 'polar_to_cartesian', 'cartesian_to_natural'
+           'cartesian_to_polar', 'polar_to_cartesian', 'cartesian_to_natural',
+           'path_curvature'
            ]
 
 # geodetic defining parameters (wgs84: http://earth-info.nga.mil/GandG/publications/tr8350.2/wgs84fin.pdf)
@@ -301,7 +304,10 @@ def llh2enu(lon, lat, h, lon0=0., lat0=0., h0=0., radian=False):
 ### DISTANCES ###
 def haversine(lon, lat, h=0.):
     '''
-    Great circle distance and bearing between longitude and latitude coordinates
+    Great circle distance and bearing between consecutive longitude and latitude coordinates
+    along the last axis: lon, lat of shape (..., n) give distance and bearing of shape (..., n-1).
+    For the separation of pairs of points use np.stack([lon1, lon2], axis=-1) (and lat); then
+    polar_to_cartesian(distance, bearing_to_standard(bearing)) gives the east and north separation.
     Bearing is calculated with:
         θ = atan2(sin(Δlon).cos(lat_2nd),
                   cos(lat_1st).sin(lat_2nd) − sin(lat_1st).cos(lat_2nd).cos(Δlon))
@@ -321,8 +327,8 @@ def haversine(lon, lat, h=0.):
     dlamb = np.diff(lamb)
     dphi = np.diff(phi)
 
-    i = (slice(0, -1))
-    ip1 = (slice(1, None))
+    i = (Ellipsis, slice(0, -1))
+    ip1 = (Ellipsis, slice(1, None))
 
     if np.all(h == 0.):
         h=0.
@@ -331,9 +337,8 @@ def haversine(lon, lat, h=0.):
 
     a = np.sin(dphi / 2)**2 + np.cos(phi[i]) * np.cos(phi[ip1]) * np.sin(dlamb / 2)**2
     c = 2 * np.arcsin(np.sqrt(a))
-    R = 6371e3
 
-    distance = c * (R + h)
+    distance = c * (R_EARTH + h)
 
     x = np.sin(dlamb) * np.cos(phi[ip1])
     y = np.cos(phi[i]) * np.sin(phi[ip1]) - np.sin(phi[i]) * np.cos(phi[ip1]) * np.cos(dlamb)
@@ -456,3 +461,42 @@ def cartesian_to_natural(u, v, theta, bearing=False):
     vn = -u * np.sin(theta) + v * np.cos(theta)
 
     return ut, vn
+
+
+def path_curvature(time, lon, lat, window=None, min_points=4):
+    """
+    Signed curvature kappa (1/m, positive for anticlockwise turning) of a track from positions in time,
+    kappa = (x' y'' - y' x'') / (x'^2 + y'^2)^(3/2) with time derivatives (Bower and Rossby 1989; as in
+    Jakes et al. 2024). x, y on the local tangent plane at the mean position.
+
+    window : None for centred differences (np.gradient), or a time window (np.timedelta64): the derivatives
+             come from a least-squares quadratic in time fitted to the positions within +-window/2 of each
+             point. This handles irregular sampling (e.g. EM-APEX profiles in close down/up pairs) and
+             smooths GPS noise; the window should be shorter than the meander time scale (a day or so).
+    Returns kappa at each input position (NaN where the speed is zero or there are too few points).
+    """
+    time = np.asarray(time).astype('datetime64[ns]')
+    lon, lat = np.asarray(lon, float), np.asarray(lat, float)
+    dist, bearing = haversine(np.stack([np.full_like(lon, np.nanmean(lon)), lon], axis=-1),
+                              np.stack([np.full_like(lat, np.nanmean(lat)), lat], axis=-1))
+    x, y = polar_to_cartesian(dist[:, 0], bearing_to_standard(bearing[:, 0]))
+    t = (time - time[0]) / np.timedelta64(1, 's')
+    if window is None:
+        xt, yt = np.gradient(x, t), np.gradient(y, t)
+        xtt, ytt = np.gradient(xt, t), np.gradient(yt, t)
+    else:
+        half = 0.5 * np.timedelta64(window, 'ns') / np.timedelta64(1, 's')
+        xt, yt, xtt, ytt = (np.full(t.size, np.nan) for _ in range(4))
+        ok = np.isfinite(x) & np.isfinite(y) & np.isfinite(t)
+        for i in np.where(ok)[0]:
+            sel = ok & (np.abs(t - t[i]) <= half)
+            if sel.sum() < min_points:
+                continue
+            tau = (t[sel] - t[i]) / half                       # scaled for conditioning
+            A = np.stack([np.ones_like(tau), tau, tau ** 2], axis=1)
+            (_, x1, x2), *_ = np.linalg.lstsq(A, x[sel], rcond=None)
+            (_, y1, y2), *_ = np.linalg.lstsq(A, y[sel], rcond=None)
+            xt[i], yt[i], xtt[i], ytt[i] = x1 / half, y1 / half, 2 * x2 / half ** 2, 2 * y2 / half ** 2
+    sp3 = (xt ** 2 + yt ** 2) ** 1.5
+    with np.errstate(invalid='ignore', divide='ignore'):
+        return np.where(sp3 > 0, (xt * ytt - yt * xtt) / sp3, np.nan)
