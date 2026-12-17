@@ -1,6 +1,7 @@
 import xarray as xr
 import numpy as np
 from gsw import Nsquared, z_from_p
+from oceanpy.constants import coriolis, R_EARTH
 from scipy.integrate import cumulative_trapezoid
 from scipy.ndimage import median_filter, gaussian_filter1d, gaussian_filter
 
@@ -155,7 +156,7 @@ def regrid_to_depth(ds, ssh, deltaD, gravity, depth_grd, variables=None):
     
     return out
 
-def smooth_topography(H, scale_km, lat='latitude', lon='longitude', R_earth=6371e3):
+def smooth_topography(H, scale_km, lat='latitude', lon='longitude', R_earth=R_EARTH):
     """
     Gaussian smoothing of the seafloor height H (lat, lon) with standard deviation `scale_km`, used for
     the slope in the kinematic bottom condition w_b = u_b . grad(h). The grid spacing in km is taken
@@ -193,6 +194,7 @@ def _bottom_level(FQ):
 
 def boundary_conditions_for_omega(grid, FQ, bottom='kinematic', *, N2=None, w_side=None, mask_topo=None,
                                   vel=None, H=None, H_slope=None, decay_scale=100.0,
+                                  ub_prime=None, vb_prime=None,
                                   dims=('time', 'depth', 'latitude', 'longitude')):
     """
     Boundary conditions for the QG omega equation solved with xinvert (see velagem/src/03_omega.py).
@@ -225,6 +227,9 @@ def boundary_conditions_for_omega(grid, FQ, bottom='kinematic', *, N2=None, w_si
     H_slope : xr.DataArray, optional, seafloor height used only for the slope in w_b = u_b . grad(h)
         (e.g. smoothed with smooth_topography); default H.
     decay_scale : float, vertical scale (m) of the lifting field (kinematic only).
+    ub_prime, vb_prime : xr.DataArray (time, latitude, longitude), optional, velocity added to the forcing
+        velocity at the bottom level in w_b (kinematic only), e.g. the deep-pressure anomaly u_b' of a deep
+        layer that the GEM does not contain.
 
     Returns
     -------
@@ -260,6 +265,9 @@ def boundary_conditions_for_omega(grid, FQ, bottom='kinematic', *, N2=None, w_si
         seafloor = ((zb < h) & has_bottom).load()
         ub = vel.u.isel(depth=(kb - 1).clip(0)).drop_vars('depth', errors='ignore')
         vb = vel.v.isel(depth=(kb - 1).clip(0)).drop_vars('depth', errors='ignore')
+        if ub_prime is not None:
+            ub = ub + ub_prime.fillna(0)
+            vb = vb + vb_prime.fillna(0)
         h_slope = h if H_slope is None else H_slope.reindex_like(zb, method='nearest').load()
         dhdx, dhdy = grid.gradient(h_slope, ['X', 'Y'])
         wb = (ub * dhdx + vb * dhdy).where(seafloor, 0).fillna(0).transpose(
@@ -270,7 +278,7 @@ def boundary_conditions_for_omega(grid, FQ, bottom='kinematic', *, N2=None, w_si
         w_lift = (wb * np.exp(-(FQ.depth - zb) / decay_scale)).where(FQ.depth >= zb, wb)
         w_lift = w_lift.transpose(*dims).load()
         # omega operator applied to w_lift: f(lat)^2 d2/dz2 (same second difference as the solver) + N2 lap_h
-        f_lat = 2 * 7.292e-5 * np.sin(np.deg2rad(FQ.latitude))
+        f_lat = coriolis(FQ.latitude)
         dz = float(abs(FQ.depth.diff('depth')).median())
         d2z = (w_lift.shift(depth=1) - 2 * w_lift + w_lift.shift(depth=-1)) / dz**2
         Lw = (f_lat**2 * d2z + N2 * grid.laplacian(w_lift)).fillna(0)

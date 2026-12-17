@@ -30,7 +30,8 @@ import xarray as xr
 from distributed import get_client
 from oceanpy.tools.netcdf import retrieve_attrs
 
-from gsw import grav, geo_strf_dyn_height, f as coriolis
+from gsw import grav, geo_strf_dyn_height
+from oceanpy.constants import coriolis
  
 __all__ = [
     'StreamFunction',
@@ -843,7 +844,7 @@ def ageostrophic_velocity_from_omega(grid, w, mParams, Qvector, boundary='surfac
     if boundary in ('zero_mean', 'poisson'):
         # f(lat), as in the omega equation solved on the sphere (xinvert, coords='lat-lon'), so that
         # div(du/dz) = -d2w/dz2 holds; the original options keep the constant f0
-        f0 = 2 * 7.2921e-5 * np.sin(np.deg2rad(w.latitude))
+        f0 = coriolis(w.latitude)
 
     dwdx, dwdy = grid.gradient(w, dims=['X', 'Y'])
     dudz = (N2 * dwdx - 2 * Qvector.Qx) / f0**2

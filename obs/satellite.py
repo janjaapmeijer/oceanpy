@@ -10,7 +10,8 @@ from scipy.interpolate import griddata, UnivariateSpline
 from scipy.ndimage import uniform_filter, gaussian_filter
 
 # from stsci.convolve import boxcar
-from gsw import f, grav
+from gsw import grav
+from oceanpy.constants import coriolis as f, G0, R_EARTH
 
 from oceanpy.tools.projections import cartesian_to_polar, polar_to_cartesian
 from oceanpy.tools.netcdf import createNetCDF
@@ -283,7 +284,7 @@ def gradient_wind_from_ssh(input_file, variables=('adt', 'ugos', 'vgos'),
     # transform polar to cartesian coordinate system
     if transform == 'xy':
         xx, yy = lat, lon
-        gravity = 9.81
+        gravity = G0
         fcor = 1e-4
     else:
         try:
@@ -294,9 +295,8 @@ def gradient_wind_from_ssh(input_file, variables=('adt', 'ugos', 'vgos'),
             xx, yy = pyproj.transform(WGS84, transform, ltlt, lnln)
         except CRSError:
             lnln, ltlt = np.meshgrid(lon.data, lat.data)
-            Rearth = 6371.e3 # Earth's radius in m
-            xx = Rearth * np.deg2rad(lnln) * np.cos(np.deg2rad(ltlt))
-            yy = Rearth * np.deg2rad(ltlt)
+            xx = R_EARTH * np.deg2rad(lnln) * np.cos(np.deg2rad(ltlt))
+            yy = R_EARTH * np.deg2rad(ltlt)
 
         # calculate coriolis force and gravity on grid
         gravity = grav(ltlt, p=0)

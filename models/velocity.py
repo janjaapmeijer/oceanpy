@@ -1,6 +1,6 @@
 import numpy as np
 import xarray as xr
-from gsw import f
+from oceanpy.constants import coriolis as f
 
 __all__ = ['geostrophic_velocity', 'ekman_velocity']
 

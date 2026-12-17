@@ -1,5 +1,6 @@
 import numpy as np
 import xarray as xr
+from oceanpy.constants import R_EARTH
 
 __all__ = ['Grid', 'derivative']
 
@@ -145,7 +146,7 @@ class Grid(object):
         if cached is not None:
             return cached
         
-        scales = self._build_scales(var, dims, R=6371.2e3, deg2rad=np.pi / 180)
+        scales = self._build_scales(var, dims, R=R_EARTH, deg2rad=np.pi / 180)
         self._scale_cache[key] = scales
         return scales
     
