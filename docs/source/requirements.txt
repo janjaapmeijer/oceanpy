@@ -1,4 +1,8 @@
-pip
-sphinx
-sphinx_rtd_theme
+sphinx>=7
+sphinx_rtd_theme>=2
 nbsphinx
+ipython
+numpy
+scipy
+xarray
+pandas

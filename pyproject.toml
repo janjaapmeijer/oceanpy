@@ -1,16 +1,36 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "oceanpy"
-version = "0.0.1"
-description = "Python package for Oceanography"
-authors = [{name="Jan Jaap Meijer", email="janjaapmeijer@gmail.com"},]
-# license = "Apache-2.0"
-# repository = "https://github.com/janjaapmeijer/oceanpy"
-# documentation = "oceanpy.readthedocs.io"
+version = "0.1.0"
+description = "Python package for physical oceanography"
+readme = "README.md"
+authors = [{name = "Jan Jaap Meijer", email = "janjaapmeijer@gmail.com"}]
+requires-python = ">=3.9"
+dependencies = [
+    "numpy",
+    "scipy",
+    "xarray",
+    "pandas",
+    "gsw",
+    "netCDF4",
+    "pyproj",
+    "xgcm",
+    "scikit-image",
+    "matplotlib",
+]
 
-[tool.setuptools.packages.find]
-where = ["models", "obs", "plot", "stats", "tools"]
+[project.optional-dependencies]
+parallel = ["dask", "distributed", "joblib"]
+docs = ["sphinx>=7", "sphinx_rtd_theme>=2", "nbsphinx", "ipython"]
 
-[build-system]
-requires = ["setuptools", "wheel", "numpy", "pyproj", "netCDF4", "scipy", "gsw", "xarray", "dask", "xgcm", "scikit-image", "ffmpeg", "sphinx", "nbsphinx", "pandoc"]
-  # - nbconvert
-  # - ipykernel
+[project.urls]
+Repository = "https://github.com/janjaapmeijer/oceanpy"
+Documentation = "https://oceanpy.readthedocs.io"
+
+# The repository root is the package itself (oceanpy/__init__.py, oceanpy/obs, ...).
+[tool.setuptools]
+package-dir = {"oceanpy" = "."}
+packages = ["oceanpy", "oceanpy.models", "oceanpy.obs", "oceanpy.plot", "oceanpy.tools"]
