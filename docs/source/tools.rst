@@ -2,13 +2,21 @@
 Tools and plotting
 ==================
 
+Constants
+---------
+
+Physical constants shared by all modules. Reference values such as a
+reference density are keyword arguments of the functions that use them.
+
+.. automodule:: oceanpy.constants
+
 Contours
 --------
 
 .. automodule:: oceanpy.tools.contour
 
-Projections and distances
--------------------------
+Projections, distances and track curvature
+------------------------------------------
 
 .. automodule:: oceanpy.tools.projections
 

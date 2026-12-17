@@ -5,25 +5,40 @@ Getting Started
 Installation
 ------------
 
-Clone the repository and install it into your environment:
+Create the conda environment with all dependencies from ``environment.yml``
+(conda-forge), then install OceanPy itself into it:
 
 .. code-block:: bash
 
    git clone https://github.com/janjaapmeijer/oceanpy.git
-   pip install -e oceanpy
+   cd oceanpy
+   conda env create -f environment.yml
+   conda activate oceanpy
+   pip install --no-deps -e .
+
+``--no-deps`` leaves the dependencies to conda, so pip does not replace
+conda packages.
 
 Dependencies
 ------------
 
-Core: ``numpy``, ``scipy``, ``xarray``, ``pandas``, ``gsw`` (TEOS-10),
-``netCDF4``, ``pyproj``, ``xgcm``, ``scikit-image`` and ``matplotlib``.
+``environment.yml`` lists everything OceanPy uses:
 
-Optional:
+* Core: ``numpy``, ``scipy``, ``xarray``, ``pandas``, ``gsw`` (TEOS-10),
+  ``netcdf4``, ``pyproj``, ``xgcm``, ``scikit-image``, ``matplotlib`` and
+  ``ffmpeg`` (saving animations).
+* Parallel computation: ``dask``, ``distributed`` and ``joblib``.
+* Used by specific modules:
 
-* ``pygamma_n``: neutral density (:func:`oceanpy.obs.satgem.neutral_density`).
-* ``dask`` / ``distributed``: parallel computation of large fields.
-* ``xinvert``: solves the omega equation in VelaGEM; OceanPy builds its
-  forcing and boundary conditions (:mod:`oceanpy.obs.omega`).
+  * ``pygamma_n``: neutral density (:func:`oceanpy.obs.satgem.neutral_density`).
+  * ``xinvert``: Poisson inversion in :mod:`oceanpy.obs.velocity`.
+  * ``pytmd``: tidal currents in :mod:`oceanpy.obs.tides`.
+
+* Optional: ``shapely``, ``pyshp`` and ``xlrd``, used only by
+  ``tools/shapefiles`` and ``tools/readwrite``.
+
+Modules are imported on first use, so a missing package only raises an error
+when a module that needs it is first used.
 
 Quick start
 -----------

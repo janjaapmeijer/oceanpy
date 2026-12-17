@@ -1,6 +1,7 @@
-from .utilities import *
-from .projections import *
-from .netcdf import *
-from .contour import *
+"""oceanpy.tools"""
+# Modules are imported on first use (oceanpy/_lazy.py); the order is that of the former
+# `from .<module> import *` lines (a name in several modules resolves to the last).
+from .._lazy import attach as _attach
 
-# __all__ = ['utilities', 'projections', 'netcdf']
+_MODULES = ['utilities', 'projections', 'netcdf', 'contour']
+__getattr__, __dir__, __all__ = _attach(__name__, __file__, _MODULES)

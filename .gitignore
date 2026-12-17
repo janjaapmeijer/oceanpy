@@ -5,3 +5,7 @@ __pycache__/*
 __pycache__
 *.pyc
 .ipynb_checkpoints
+
+# Sphinx build output
+docs/build/
+docs/_build/

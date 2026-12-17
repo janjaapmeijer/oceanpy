@@ -1,11 +1,7 @@
-from .satellite import *
-from .ctd import *
-from .grid import *
-from .satgem import *
-from .velocity import *
-from .omega import *
-from .advection import *
-from .spice import *
-# from .projections import *
-from .tides import *
-from .vertical_velocity import *
+"""oceanpy.obs"""
+# Modules are imported on first use (oceanpy/_lazy.py); the order is that of the former
+# `from .<module> import *` lines (a name in several modules resolves to the last).
+from .._lazy import attach as _attach
+
+_MODULES = ['satellite', 'ctd', 'grid', 'satgem', 'velocity', 'omega', 'advection', 'spice', 'hydrography', 'tides', 'vertical_velocity']
+__getattr__, __dir__, __all__ = _attach(__name__, __file__, _MODULES)

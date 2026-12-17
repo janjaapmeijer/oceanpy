@@ -66,6 +66,14 @@ Tides
 
 .. automodule:: oceanpy.obs.tides
 
+Hydrographic profiles
+---------------------
+
+Dynamic height (constant gravity), steric height, threshold mixed-layer depth
+and front criteria on plain numpy (profile, pressure) arrays.
+
+.. automodule:: oceanpy.obs.hydrography
+
 CTD profiles
 ------------
 

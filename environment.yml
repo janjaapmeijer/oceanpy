@@ -1,26 +1,41 @@
-name: oceanpy-env
+# Conda environment for oceanpy and its dependencies.
+#   conda env create -f environment.yml
+#   conda activate oceanpy
+#   pip install -e .
+# The documentation is built separately with pip (docs/source/requirements.txt).
+name: oceanpy
 
 channels:
   - conda-forge
-  # - http://ssb.stsci.edu/astroconda
 
 dependencies:
-  - python>=3.6
-  - numpy
-  - pyproj
-  - netCDF4
-  - scipy
-  - gsw
-  - xarray
-  - dask
-  - xgcm
-  - scikit-image
-  - ffmpeg
-  # - nbconvert
-  # - ipykernel
-  - sphinx
-  - nbsphinx
-  - pandoc
+  - python>=3.11
   - pip
 
-  # - stsci.convolve
+  # core
+  - numpy
+  - scipy
+  - xarray
+  - pandas
+  - gsw               # TEOS-10
+  - netcdf4
+  - pyproj
+  - xgcm              # models/gcm
+  - scikit-image      # tools/contour
+  - matplotlib        # plot
+  - ffmpeg            # plot/animations: saving .mp4
+
+  # parallel computation
+  - dask
+  - distributed       # obs/velocity
+  - joblib            # obs/satgem
+
+  # science dependencies of specific modules
+  - pygamma_n         # obs/satgem: neutral density
+  - xinvert           # obs/velocity: Poisson inversion
+  - pytmd             # obs/tides
+
+  # optional, imported only by the functions that use them
+  - shapely           # tools/shapefiles
+  - pyshp             # tools/shapefiles (import shapefile)
+  - xlrd              # tools/readwrite
