@@ -48,7 +48,7 @@ oceanpy
 │   ├── hydrography.py     dynamic height (constant g), steric height, threshold MLD, front criteria
 │   └── stability.py       mixed layer depth
 ├── models                 GCM diagnostics (grid, vorticity budget, velocity)
-├── plot                   animations
+├── plot                   animations, maps (south-polar map axes)
 ├── tools                  contours, projections/distances, track curvature, netCDF attributes
 └── docs
 ```

@@ -3,5 +3,5 @@
 # `from .<module> import *` lines (a name in several modules resolves to the last).
 from .._lazy import attach as _attach
 
-_MODULES = ['animations']
+_MODULES = ['animations', 'maps']
 __getattr__, __dir__, __all__ = _attach(__name__, __file__, _MODULES)
