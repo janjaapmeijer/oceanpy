@@ -620,7 +620,11 @@ class GradientWindVelocity:
         SH cyclonic     (Rcurv < 0, f < 0):  use plus
         SH anticyclonic (Rcurv > 0, f < 0):  use minus
  
-    Falls back to geostrophic speed where Rcurv = 0 or the discriminant
+    In all four cases this is the regular root, evaluated without
+    cancellation as Vgw = 2 Vg / (1 + sqrt(1 + 4 Vg κ / f)), κ = 1/R
+    (equal to Vg where κ = 0).
+
+    Falls back to geostrophic speed where κ is undefined or the discriminant
     is negative (imaginary root — rare, occurs in very tight anticyclones).
  
     Parameters
@@ -699,26 +703,14 @@ class GradientWindVelocity:
         # orient = self.geostrophic.streamfunc.orientation
         orient = np.arctan2(geo_ds['vg'], geo_ds['ug'])
  
-        # radius of curvature — masked where κ = 0
-        Rcurv = (1.0 / kappa).where(kappa != 0)
- 
-        # gradient wind discriminant
-        discriminant = (fcor**2 * Rcurv**2) / 4 + fcor * Rcurv * Vg
-        root         = np.sqrt(discriminant.where(discriminant >= 0))
-        half_fR      = -(fcor * Rcurv) / 2
- 
-        NH      = fcor >= 0
-        SH      = fcor <  0
-        cyc     = Rcurv <= 0
-        anticyc = Rcurv >  0
-        fallback = (~np.isfinite(kappa)) | (kappa == 0) | (discriminant < 0)
- 
-        Vgw = xr.where(fallback,      Vg,
-              xr.where(NH & cyc,      half_fR - root,
-              xr.where(NH & anticyc,  half_fR + root,
-              xr.where(SH & cyc,      half_fR + root,
-              xr.where(SH & anticyc,  half_fR - root,
-                                      Vg)))))
+        # regular root of V²κ + fV = fVg (the branch that tends to Vg as κ -> 0; the four sign cases of the
+        # docstring all select it), written without cancellation:
+        #     Vgw = -fR/2 ± sqrt(f²R²/4 + fRVg) = 2Vg / (1 + sqrt(1 + 4Vgκ/f)),   R = 1/κ
+        # The R form subtracts two numbers of size fR/2: on nearly straight streamlines (κ ~ 1e-26 1/m) its
+        # rounding error was ~1e6 m/s.
+        discriminant = 1 + 4 * Vg * kappa / fcor
+        fallback = (~np.isfinite(kappa)) | (discriminant < 0)
+        Vgw = xr.where(fallback, Vg, 2 * Vg / (1 + np.sqrt(discriminant.where(~fallback))))
  
         # project onto Cartesian components using the flow orientation
         # ugw  = -Vgw * np.sin(orient)
